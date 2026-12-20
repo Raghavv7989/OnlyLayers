@@ -19,6 +19,7 @@ import {
   ChevronUp,
   Shield,
   Lock,
+  Database,
 } from 'lucide-react';
 import {
   getStoredResume,
@@ -38,6 +39,12 @@ import {
   clearResumeDossier,
   analyzeAndIndexResume,
 } from '../services/resumeAnalyzer';
+import {
+  indexResumeToVectorDB,
+  getAllRAGChunks,
+  clearRAGVectorDB,
+  type ResumeChunk,
+} from '../services/resumeRAG';
 import {
   getStoredGroqApiKey,
   setStoredGroqApiKey,
@@ -68,9 +75,11 @@ export const ResumeMatcher: React.FC = () => {
   const [copiedDossier, setCopiedDossier] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Candidate Dossier State (Strict Grounding)
+  // Candidate Dossier & RAG Vector DB State (Strict Grounding)
   const [dossier, setDossier] = useState<string>(getStoredResumeDossier());
   const [detectedProjects, setDetectedProjects] = useState<string[]>(getStoredDetectedProjects());
+  const [ragChunks, setRagChunks] = useState<ResumeChunk[]>([]);
+  const [selectedChunkId, setSelectedChunkId] = useState<string | null>(null);
   const [isIndexing, setIsIndexing] = useState(false);
   const [showDossierPreview, setShowDossierPreview] = useState(false);
   const [pdfWarning, setPdfWarning] = useState<string | null>(null);
@@ -113,6 +122,13 @@ export const ResumeMatcher: React.FC = () => {
     if (savedResume && savedJD) {
       setMatchResult(extractKeywordMatch(savedResume, savedJD));
     }
+
+    // Load persisted RAG chunks from IndexedDB
+    void getAllRAGChunks().then((chunks) => {
+      if (chunks.length > 0) {
+        setRagChunks(chunks);
+      }
+    });
   }, []);
 
   const handlePasteGroqKey = async () => {
@@ -165,11 +181,20 @@ export const ResumeMatcher: React.FC = () => {
     setIndexSuccessMsg(null);
 
     try {
-      const result = await analyzeAndIndexResume(textToAnalyze, jdText);
-      setDossier(result.dossierMarkdown);
-      setDetectedProjects(result.detectedProjects);
+      const [dossierResult, ragResult] = await Promise.all([
+        analyzeAndIndexResume(textToAnalyze, jdText),
+        indexResumeToVectorDB(textToAnalyze, jdText),
+      ]);
+      setDossier(dossierResult.dossierMarkdown);
+      const effectiveProjects =
+        dossierResult.detectedProjects.length > 0
+          ? dossierResult.detectedProjects
+          : ragResult.detectedProjects;
+      setDetectedProjects(effectiveProjects);
+      setRagChunks(ragResult.chunks);
+      setSelectedChunkId(null);
       setIndexSuccessMsg(
-        `✓ Candidate Dossier Locked: ${result.detectedProjects.length} projects extracted with exact tech stacks & zero-hallucination hooks.`
+        `✓ Dossier & Vector DB Indexed: ${ragResult.chunks.length} semantic chunks stored (${ragResult.hasEmbeddings ? 'text-embedding-004 + BM25' : 'BM25 Hybrid'}).`
       );
       setTimeout(() => setIndexSuccessMsg(null), 5000);
     } catch (err: unknown) {
@@ -245,8 +270,11 @@ export const ResumeMatcher: React.FC = () => {
     setResumeText('');
     setStoredResume('');
     clearResumeDossier();
+    void clearRAGVectorDB();
     setDossier('');
     setDetectedProjects([]);
+    setRagChunks([]);
+    setSelectedChunkId(null);
     setUploadedFileName(null);
     setPdfWarning(null);
     setIndexSuccessMsg(null);
@@ -442,6 +470,90 @@ export const ResumeMatcher: React.FC = () => {
               </span>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* RAG Vector DB Status Indicator & Clickable Chunk Pills */}
+      {ragChunks.length > 0 && (
+        <div className="p-2.5 rounded-xl border border-cyan-500/35 bg-gradient-to-br from-cyan-950/50 via-slate-900/90 to-black/80 shadow-md shadow-cyan-950/30 space-y-2 shrink-0">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2 font-mono text-[11px] font-bold text-cyan-300">
+              <span className="text-emerald-400 animate-pulse">●</span>
+              <Database className="w-3.5 h-3.5 text-cyan-400" />
+              <span>RAG Vector DB Active ({ragChunks.length} Chunks Indexed)</span>
+            </div>
+            <span className="text-[9px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/25 text-cyan-200">
+              {ragChunks.some((c) => Array.isArray(c.embedding) && c.embedding.length > 0)
+                ? '70% Vector + 30% BM25'
+                : 'BM25 + Exact Keyword'}
+            </span>
+          </div>
+
+          {/* Clickable Chunk Pills */}
+          <div className="flex flex-wrap gap-1.5">
+            {ragChunks.map((chunk) => {
+              const isSelected = selectedChunkId === chunk.id;
+              const badgePrefix =
+                chunk.type === 'profile_summary'
+                  ? '👤'
+                  : chunk.type === 'project'
+                  ? '📁'
+                  : chunk.type === 'experience'
+                  ? '💼'
+                  : '⭐';
+              return (
+                <button
+                  key={chunk.id}
+                  type="button"
+                  onClick={() => setSelectedChunkId(isSelected ? null : chunk.id)}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-mono flex items-center gap-1 transition-all border ${
+                    isSelected
+                      ? 'bg-cyan-500/30 border-cyan-300 text-white shadow-sm shadow-cyan-500/30'
+                      : 'bg-white/5 hover:bg-cyan-500/15 border-white/15 hover:border-cyan-400/40 text-slate-200'
+                  }`}
+                  title={`Click to inspect ${chunk.type} chunk`}
+                >
+                  <span>{badgePrefix}</span>
+                  <span className="font-semibold truncate max-w-[180px]">{chunk.title}</span>
+                  <span className="text-[8px] opacity-70 uppercase">{chunk.type.replace('_', ' ')}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Selected Chunk Inspector */}
+          {(() => {
+            const activeChunk = ragChunks.find((c) => c.id === selectedChunkId);
+            if (!activeChunk) return null;
+            return (
+              <div className="p-2.5 rounded-lg border border-cyan-400/30 bg-slate-950/90 space-y-1.5 text-xs">
+                <div className="flex items-center justify-between flex-wrap gap-1">
+                  <span className="font-mono font-bold text-cyan-200 text-[11px]">
+                    [{activeChunk.type.toUpperCase()}] {activeChunk.title}
+                  </span>
+                  <span className="text-[9px] font-mono text-slate-400">
+                    {activeChunk.embedding ? `Vector: ${activeChunk.embedding.length}d` : 'BM25 Tokens'}{' '}
+                    • {Object.keys(activeChunk.tokens || {}).length} terms
+                  </span>
+                </div>
+                {activeChunk.techStack.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {activeChunk.techStack.map((tech, i) => (
+                      <span
+                        key={i}
+                        className="px-1.5 py-0.2 rounded bg-indigo-500/20 border border-indigo-400/30 text-indigo-200 text-[9px] font-mono"
+                      >
+                        {tech}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                <p className="text-[11px] text-slate-300 font-sans leading-relaxed whitespace-pre-wrap select-text">
+                  {activeChunk.content}
+                </p>
+              </div>
+            );
+          })()}
         </div>
       )}
 

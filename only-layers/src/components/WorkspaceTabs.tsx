@@ -229,6 +229,8 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
   const [streamingAnswer, setStreamingAnswer] = useState('');
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationTimeMs, setGenerationTimeMs] = useState<number | null>(null);
+  const [ragMatchedLabels, setRagMatchedLabels] = useState<string[]>([]);
+  const [ragLatencyMs, setRagLatencyMs] = useState<number | null>(null);
   const [manualInput, setManualInput] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -440,6 +442,11 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
               }
             }
           },
+          onRagMatch: (matchedLabels, latencyMs) => {
+            if (isAnswerLockedRef.current) return;
+            setRagMatchedLabels(matchedLabels);
+            setRagLatencyMs(latencyMs);
+          },
           onVolumeChange: (levels) => {
             setVolumeLevels(levels);
           },
@@ -491,6 +498,8 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
 
     setIsGenerating(true);
     setStreamingAnswer('');
+    setRagMatchedLabels([]);
+    setRagLatencyMs(null);
     startTimeRef.current = Date.now();
     setGenerationTimeMs(null);
     semanticGuard.setGeneratingAnswer();
@@ -506,6 +515,12 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
         question: cleanQ,
         resumeContext,
         conversationHistory: groqHistory,
+        onRagMatch: (matchedLabels, latencyMs) => {
+          if (!abortController.signal.aborted) {
+            setRagMatchedLabels(matchedLabels);
+            setRagLatencyMs(latencyMs);
+          }
+        },
         onChunk: (chunk) => {
           if (!abortController.signal.aborted) {
             setStreamingAnswer(chunk);
@@ -595,7 +610,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
       return;
     }
 
-    if (isListening) {
+    if (isListening || audioPipeline.hasPendingUtterance()) {
       await audioPipeline.forceTrigger();
     }
   };
@@ -618,6 +633,8 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
     setConversationHistory([]);
     setStreamingAnswer('');
     setGenerationTimeMs(null);
+    setRagMatchedLabels([]);
+    setRagLatencyMs(null);
     semanticGuard.unlockAwaitingQuestion();
   };
 
@@ -818,13 +835,13 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                         <span>{vadStatusText}</span>
                       </span>
 
-                      {/* Live Diagnostics: Real-time RMS + 420ms Pause Timer */}
+                      {/* Live Diagnostics: Real-time RMS + 850ms Pause Timer */}
                       {vadDiagnostics && (
                         <span className="hidden sm:inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded bg-black/60 text-slate-300 font-mono border border-white/10">
                           <span>🎙️ RMS: {vadDiagnostics.rms.toFixed(3)}</span>
                           <span className="text-slate-600">|</span>
                           <span className={vadDiagnostics.silenceMs > 0 ? 'text-amber-400 font-semibold' : 'text-slate-400'}>
-                            Pause: {vadDiagnostics.silenceMs}ms/420ms
+                            Pause: {vadDiagnostics.silenceMs}ms/{vadDiagnostics.targetSilenceMs}ms
                           </span>
                         </span>
                       )}
@@ -858,7 +875,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                 {/* Status / Force Answer */}
                 <div className="flex items-center gap-1.5">
                   <span className="text-[10px] text-slate-400 font-mono hidden md:inline">
-                    VAD: <strong>500ms</strong> | <strong>Cmd+Enter</strong>
+                    VAD: <strong>850ms</strong> | <strong>Cmd+Enter</strong>
                   </span>
                   <button
                     onClick={handleManualForceTrigger}
@@ -954,7 +971,18 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                       </>
                     )}
 
-                    {detectedProjects.length > 0 && (
+                    {ragMatchedLabels.length > 0 ? (
+                      <span
+                        className="text-[9px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-mono border border-cyan-400/30 flex items-center gap-1 shadow-sm max-w-[240px]"
+                        title={`RAG Match (${ragLatencyMs ?? '<50'}ms): ${ragMatchedLabels.join(' • ')}`}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+                        <span className="truncate">
+                          RAG Match: {ragMatchedLabels[0]}
+                          {ragMatchedLabels.length > 1 ? ` +${ragMatchedLabels.length - 1}` : ''}
+                        </span>
+                      </span>
+                    ) : detectedProjects.length > 0 ? (
                       <span
                         className="text-[9px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-mono border border-emerald-500/30 flex items-center gap-1 shadow-sm"
                         title={`Grounded strictly in ${detectedProjects.length} resume projects: ${detectedProjects.join(', ')}`}
@@ -962,7 +990,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                         <span>Resume Grounded ✓ ({detectedProjects.length} Projects)</span>
                       </span>
-                    )}
+                    ) : null}
 
                     {conversationHistory.length > 0 && (
                       <span className="text-[9px] px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-300 font-mono border border-indigo-500/30">
@@ -1041,7 +1069,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                       <div className="flex flex-col items-center justify-center h-full py-6 text-slate-500 text-center space-y-1 select-none">
                         <Zap className="w-5 h-5 text-slate-600" />
                         <p className="text-xs font-sans">
-                          Answers stream token-by-token automatically upon 550ms silence pause.
+                          Answers stream token-by-token automatically upon 850ms silence pause (with semantic stitching).
                         </p>
                         <p className="text-[10px] font-mono text-slate-600">
                           Structured as: 🗣️ SAY THIS (2–3 spoken sentences) • ⚡ CUES (resume & trade-offs)

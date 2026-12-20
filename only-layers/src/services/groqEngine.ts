@@ -8,6 +8,11 @@
 
 import { getCachedInterviewContext, buildGroundedParakeetSystemPrompt, BASE_PARAKEET_PERSONA, STRICT_RESUME_GROUNDED_PROMPT } from './resumeEngine';
 import { getStoredDetectedProjects, getStoredResumeDossier } from './resumeAnalyzer';
+import {
+  retrieveRelevantResumeChunks,
+  buildWhisperVocabularyPrompt,
+  type ResumeChunk,
+} from './resumeRAG';
 import { streamQuickAnswer, type ConversationTurn } from './geminiLive';
 
 export { STRICT_RESUME_GROUNDED_PROMPT };
@@ -40,19 +45,22 @@ export interface GroqConversationTurn {
 export interface GroqStreamOptions {
   question: string;
   resumeContext?: string;
+  ragChunks?: ResumeChunk[];
   conversationHistory?: GroqConversationTurn[];
+  onRagMatch?: (matchedLabels: string[], latencyMs: number) => void;
   onChunk: (chunkText: string) => void;
   signal?: AbortSignal;
 }
 
 /**
  * Stage 1: Blazing-Fast ASR via Groq Whisper Large-v3-Turbo
- * Returns clean transcribed text in ~150ms-250ms with zero hallucinations.
+ * Seeds the Whisper `prompt` field with candidate projects & tech stack for accurate technical noun recognition.
  */
 export async function transcribeAudioWithGroqWhisper(
   wavBlob: Blob,
   language = 'en',
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  prompt?: string
 ): Promise<{ text: string; durationMs: number }> {
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
@@ -70,6 +78,11 @@ export async function transcribeAudioWithGroqWhisper(
   formData.append('temperature', '0');
   formData.append('language', language);
   formData.append('response_format', 'json');
+
+  const vocabPrompt = prompt !== undefined ? prompt.trim() : buildWhisperVocabularyPrompt();
+  if (vocabPrompt) {
+    formData.append('prompt', vocabPrompt);
+  }
 
   const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
     method: 'POST',
@@ -109,7 +122,9 @@ let cachedWorkingGroqModel: string | null = null;
 export async function streamGroqAnswer({
   question,
   resumeContext,
+  ragChunks,
   conversationHistory = [],
+  onRagMatch,
   onChunk,
   signal,
 }: GroqStreamOptions): Promise<string> {
@@ -122,7 +137,25 @@ export async function streamGroqAnswer({
     throw new Error('Groq API Key is not configured.');
   }
 
-  const systemPrompt = buildGroundedParakeetSystemPrompt(resumeContext);
+  let effectiveRagChunks = ragChunks;
+  let matchedLabels: string[] = [];
+  if (!effectiveRagChunks) {
+    const retrieval = await retrieveRelevantResumeChunks(question, 3);
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    effectiveRagChunks = retrieval.chunks;
+    matchedLabels = retrieval.matchedLabels;
+    if (matchedLabels.length > 0) {
+      onRagMatch?.(matchedLabels, retrieval.latencyMs);
+    }
+  } else {
+    matchedLabels = effectiveRagChunks
+      .filter((c) => c.type !== 'profile_summary')
+      .map((c) => c.title);
+  }
+
+  const systemPrompt = buildGroundedParakeetSystemPrompt(resumeContext, effectiveRagChunks);
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     { role: 'system', content: systemPrompt },
@@ -135,10 +168,12 @@ export async function streamGroqAnswer({
     }
   }
 
-  // Build ground-anchored user payload with dynamic dossier projects
+  // Build ground-anchored user payload with matched RAG chunks or dossier projects
   const detectedProjects = getStoredDetectedProjects();
   let userPayload = question;
-  if (detectedProjects.length > 0) {
+  if (matchedLabels.length > 0) {
+    userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short first-person spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Ground 100% in the retrieved RAG context (${matchedLabels.slice(0, 3).join(', ')}). Zero AI clichés.`;
+  } else if (detectedProjects.length > 0) {
     userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier projects (${detectedProjects.slice(0, 4).join(', ')}). Zero AI clichés.`;
   } else if (getStoredResumeDossier() || localStorage.getItem('only_layers_resume_text')) {
     userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier. Zero AI clichés.`;
@@ -169,7 +204,7 @@ export async function streamGroqAnswer({
         body: JSON.stringify({
           model,
           temperature: 0.3,
-          max_tokens: 150,
+          max_tokens: 160,
           stream: true,
           messages,
         }),
@@ -264,7 +299,9 @@ export async function streamGroqAnswer({
 export async function streamParakeetAnswerFromText({
   question,
   resumeContext,
+  ragChunks,
   conversationHistory = [],
+  onRagMatch,
   onChunk,
   signal,
 }: GroqStreamOptions): Promise<string> {
@@ -275,13 +312,27 @@ export async function streamParakeetAnswerFromText({
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  let effectiveRagChunks = ragChunks;
+  if (!effectiveRagChunks) {
+    const retrieval = await retrieveRelevantResumeChunks(cleanQ, 3);
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    effectiveRagChunks = retrieval.chunks;
+    if (retrieval.matchedLabels.length > 0) {
+      onRagMatch?.(retrieval.matchedLabels, retrieval.latencyMs);
+    }
+  }
+
   // 1. Primary: Groq Llama-3.3-70b-versatile
   if (hasGroqApiKey()) {
     try {
       return await streamGroqAnswer({
         question: cleanQ,
         resumeContext,
+        ragChunks: effectiveRagChunks,
         conversationHistory,
+        onRagMatch,
         onChunk,
         signal,
       });
@@ -302,7 +353,9 @@ export async function streamParakeetAnswerFromText({
   return await streamQuickAnswer({
     prompt: cleanQ,
     resumeContext,
+    ragChunks: effectiveRagChunks,
     conversationHistory: geminiHistory,
+    onRagMatch,
     onChunk,
     signal,
   });

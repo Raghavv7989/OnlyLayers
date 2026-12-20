@@ -8,6 +8,7 @@ import {
   setStoredDetectedProjects,
   clearResumeDossier,
 } from './resumeAnalyzer';
+import { formatRAGChunksForPrompt, type ResumeChunk } from './resumeRAG';
 
 export const RESUME_STORAGE_KEY = 'only_layers_resume_text';
 export const JD_STORAGE_KEY = 'only_layers_job_description';
@@ -79,18 +80,31 @@ export const PARAKEET_SYSTEM_INSTRUCTION = BASE_PARAKEET_PERSONA;
 
 /**
  * Dynamically builds a strictly grounded system instruction prompt.
- * Always freshly reads latest Dossier, Raw Resume, Target JD, and Custom Instructions from localStorage.
+ * When `ragChunks` are supplied, injects ONLY the retrieved Top-K RAG chunks + Target Role.
+ * Otherwise falls back to latest Dossier / Raw Resume from localStorage.
  */
-export function buildGroundedParakeetSystemPrompt(customResumeOverride?: string): string {
+export function buildGroundedParakeetSystemPrompt(
+  customResumeOverride?: string,
+  ragChunks?: ResumeChunk[]
+): string {
   const resumeDossier = getStoredResumeDossier().trim();
   const rawResumeText = (customResumeOverride !== undefined ? customResumeOverride : getStoredResume()).trim();
   const jobDescription = getStoredJD().trim();
   const customInstructions = getStoredCustomInstructions().trim();
 
+  const hasRagChunks = Array.isArray(ragChunks) && ragChunks.length > 0;
+  const groundedContext = hasRagChunks
+    ? formatRAGChunksForPrompt(ragChunks)
+    : resumeDossier || rawResumeText || 'No resume uploaded.';
+
+  const contextHeading = hasRagChunks
+    ? '=== RETRIEVED RESUME CHUNKS (TOP-K RAG GROUND TRUTH) ==='
+    : '=== VERIFIED CANDIDATE DOSSIER (GROUND TRUTH) ===';
+
   return `You are whispering a direct, real-time spoken answer to a software engineer in a live interview.
 
-=== VERIFIED CANDIDATE DOSSIER (GROUND TRUTH) ===
-${resumeDossier || rawResumeText || 'No resume uploaded.'}
+${contextHeading}
+${groundedContext}
 
 === TARGET ROLE ===
 ${jobDescription || 'Software Engineering / AI-ML Role'}
@@ -98,20 +112,20 @@ ${customInstructions ? `\n=== CUSTOM INSTRUCTIONS ===\n${customInstructions}\n` 
 === IRONCLAD RULES (NEVER VIOLATE) ===
 1. MAXIMUM 2 TO 3 SHORT SENTENCES (UNDER 55 WORDS TOTAL):
    - Hit the exact answer in sentence 1. No intro fluff, no "That's a great question", no "In my experience", no concluding summary.
-   - Write like a real person talking out loud—short, direct, natural contractions ("I used", "we didn't", "it's").
-   - NEVER use AI words ("robust", "leverage", "utilize", "comprehensive", "furthermore", "moreover", "crucial", "effectively", "seamlessly").
-2. STRICT RESUME GROUNDING:
-   - For project/experience questions, ONLY mention exact tools and facts from the Candidate Dossier. Never invent technologies.
-   - For situational questions, give a 1-sentence direct bridge to a real project from the dossier + 1-sentence outcome.
+   - Write like a real person talking out loud in first person—short, direct, natural contractions ("I used", "we didn't", "it's").
+   - NEVER use AI clichés ("robust", "leverage", "utilize", "comprehensive", "furthermore", "moreover", "crucial", "effectively", "seamlessly").
+2. STRICT RAG RESUME GROUNDING:
+   - Ground 100% in the retrieved resume context above. ONLY mention exact tools, metrics, and projects present in the retrieved context—never invent technologies or projects.
+   - For situational questions, give a 1-sentence direct bridge to a retrieved project/story + 1-sentence outcome.
 3. DIRECT TECHNICAL ANSWERS:
    - If asked a conceptual question, give the crisp definition/trade-off in 2 sentences max—no textbook lectures.
 
 === OUTPUT FORMAT ===
 🗣️ SAY THIS:
-[2 to 3 short, direct spoken sentences. Plain text only. No bullets, no bolding, no heavy paragraphs.]
+[2 to 3 short, direct first-person spoken sentences. Plain text only. No bullets, no bolding, no heavy paragraphs.]
 
 ⚡ CUES:
-- [3–4 word metric/tech from resume]
+- [3–4 word metric/tech from retrieved chunks]
 - [3–4 word trade-off or follow-up]`;
 }
 

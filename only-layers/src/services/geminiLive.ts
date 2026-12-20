@@ -2,6 +2,7 @@ import { GoogleGenAI } from '@google/genai';
 import type { Part } from '@google/genai';
 import { getCachedInterviewContext, buildGroundedParakeetSystemPrompt, BASE_PARAKEET_PERSONA, STRICT_RESUME_GROUNDED_PROMPT } from './resumeEngine';
 import { getStoredDetectedProjects, getStoredResumeDossier } from './resumeAnalyzer';
+import { retrieveRelevantResumeChunks, type ResumeChunk } from './resumeRAG';
 
 export { STRICT_RESUME_GROUNDED_PROMPT };
 
@@ -71,6 +72,8 @@ export interface StreamAnswerOptions {
   conversationHistory?: ConversationTurn[];
   systemPrompt?: string;
   resumeContext?: string;
+  ragChunks?: ResumeChunk[];
+  onRagMatch?: (matchedLabels: string[], latencyMs: number) => void;
   onChunk: (chunkText: string) => void;
   signal?: AbortSignal;
 }
@@ -83,6 +86,8 @@ export async function streamQuickAnswer({
   conversationHistory = [],
   systemPrompt,
   resumeContext,
+  ragChunks,
+  onRagMatch,
   onChunk,
   signal,
 }: StreamAnswerOptions): Promise<string> {
@@ -95,8 +100,28 @@ export async function streamQuickAnswer({
     throw new Error('Gemini API key is missing. Please enter your API key in Settings.');
   }
 
+  let effectiveRagChunks = ragChunks;
+  let matchedLabels: string[] = [];
+  if (!systemPrompt) {
+    if (!effectiveRagChunks) {
+      const retrieval = await retrieveRelevantResumeChunks(prompt, 3);
+      if (signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      effectiveRagChunks = retrieval.chunks;
+      matchedLabels = retrieval.matchedLabels;
+      if (matchedLabels.length > 0) {
+        onRagMatch?.(matchedLabels, retrieval.latencyMs);
+      }
+    } else {
+      matchedLabels = effectiveRagChunks
+        .filter((c) => c.type !== 'profile_summary')
+        .map((c) => c.title);
+    }
+  }
+
   // Pre-load grounded context into persistent system instruction
-  const effectiveSystemPrompt = systemPrompt || buildGroundedParakeetSystemPrompt(resumeContext);
+  const effectiveSystemPrompt = systemPrompt || buildGroundedParakeetSystemPrompt(resumeContext, effectiveRagChunks);
 
   // Multi-Turn Conversation Memory Construction
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -107,10 +132,12 @@ export async function streamQuickAnswer({
     }
   }
 
-  // Build ground-anchored user payload with dynamic dossier projects
+  // Build ground-anchored user payload with matched RAG chunks or dossier projects
   const detectedProjects = getStoredDetectedProjects();
   let userPayload = prompt;
-  if (detectedProjects.length > 0) {
+  if (matchedLabels.length > 0) {
+    userPayload = `[Interviewer Question]: ${prompt}\n[Directive]: 2-3 short first-person spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Ground 100% in the retrieved RAG context (${matchedLabels.slice(0, 3).join(', ')}). Zero AI clichés.`;
+  } else if (detectedProjects.length > 0) {
     userPayload = `[Interviewer Question]: ${prompt}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier projects (${detectedProjects.slice(0, 4).join(', ')}). Zero AI clichés.`;
   } else if (getStoredResumeDossier() || localStorage.getItem('only_layers_resume_text')) {
     userPayload = `[Interviewer Question]: ${prompt}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier. Zero AI clichés.`;
@@ -137,7 +164,7 @@ export async function streamQuickAnswer({
             systemInstruction: effectiveSystemPrompt,
             ...(model.includes('lite') ? {} : { thinkingConfig: { thinkingBudget: 0 } }),
             temperature: 0.3,
-            maxOutputTokens: 150,
+            maxOutputTokens: 160,
           },
         });
 
@@ -169,7 +196,7 @@ export async function streamQuickAnswer({
               config: {
                 systemInstruction: effectiveSystemPrompt,
                 temperature: 0.3,
-                maxOutputTokens: 150,
+                maxOutputTokens: 160,
               },
             });
 

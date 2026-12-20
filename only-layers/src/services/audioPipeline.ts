@@ -23,6 +23,7 @@ import {
   streamGroqAnswer,
   streamParakeetAnswerFromText,
 } from './groqEngine';
+import { buildWhisperVocabularyPrompt } from './resumeRAG';
 import {
   semanticGuard,
   SpeakerTag,
@@ -68,6 +69,7 @@ export interface TranscriptSegment {
 export interface AudioPipelineCallbacks {
   onTranscriptChunk: (segment: TranscriptSegment) => void;
   onAnswerChunk: (answerText: string, isDone: boolean, latencyMs?: number) => void;
+  onRagMatch?: (matchedLabels: string[], latencyMs: number) => void;
   onVolumeChange: (levels: { interviewer: number; mic: number; waveform: number[] }) => void;
   onStatusChange: (status: {
     isListening: boolean;
@@ -82,13 +84,75 @@ export interface AudioPipelineCallbacks {
 const SAMPLE_RATE = 16000;
 const TARGET_WAV_SAMPLE_RATE = 8000;   // 8kHz 16-bit Mono WAV downsampling (half byte size, <35ms upload)
 const FRAME_SIZE = 1024;               // 1024 samples = ~64ms per frame at 16kHz for ultra-snappy response
-const SILENCE_DURATION_MS = 550;       // 550ms ultra-snappy silence trigger: fires answer immediately when question ends
+const SILENCE_DURATION_MS = 850;       // 850ms base silence threshold: prevents mid-question breathing/thinking splits
+const STITCH_GRACE_WINDOW_MS = 1400;   // 1400ms semantic stitching grace window for incomplete utterances
 const MIN_SPEECH_DURATION_MS = 700;    // Minimum 700ms spoken speech to discard short noise spikes/clicks
 const MIN_PEAK_RMS_THRESHOLD = 0.018;  // Clean RMS energy threshold for speech gating
 const MAX_UTTERANCE_CAP_MS = 25000;    // 25-second max utterance cap for long in-depth interview questions
 const COOLDOWN_MS = 250;               // 250ms ultra-fast debounce between questions
 const PRE_ROLL_FRAMES = 10;            // 10 frames * 64ms = ~640ms pre-roll ring buffer
-const CHUNK_MERGE_WINDOW_MS = 2000;    // 2.0s merge window for mid-sentence pauses
+
+const TRAILING_INCOMPLETE_WORDS = new Set([
+  'and', 'or', 'so', 'but', 'because', 'about', 'with', 'in', 'to', 'for',
+  'the', 'a', 'an', 'of', 'on', 'at', 'from', 'by', 'as', 'into', 'like',
+  'uh', 'um', 'er', 'ah', 'if', 'when', 'while', 'whether', 'which', 'that',
+  'what', 'how', 'why', 'where', 'who', 'your', 'my', 'our', 'their', 'this',
+  'these', 'those', 'is', 'are', 'was', 'were', 'can', 'could', 'would',
+  'should', 'do', 'did', 'have', 'has', 'tell', 'explain', 'describe',
+  'walk', 'talk',
+]);
+
+const TRAILING_INCOMPLETE_PHRASES = /\b(?:you know|i mean|such as|for example|kind of|sort of|talk about|tell me|walk me through)[.?!,;:\s]*$/i;
+
+const LEAD_IN_CLAUSE_PREFIX = /^(?:so|and|but|well|okay|ok|alright|now|basically|actually|for|in|at|with|regarding|about)\b/i;
+const QUESTION_OR_IMPERATIVE_CUE = /\b(?:what|why|how|when|where|which|who|whose|can|could|would|will|do|did|have|has|is|are|was|were|tell|explain|describe|walk|talk|give|compare|contrast|design|architect|implement|build|debug)\b/i;
+
+/**
+ * Inspects whether a Whisper transcript segment is semantically incomplete
+ * and likely waiting for the interviewer's continuation after a brief pause.
+ */
+export function isUtteranceSemanticallyIncomplete(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+
+  // Explicit continuation punctuation (comma, dash, ellipsis)
+  if (/[,;:\-—]$|\.\.\.$/.test(trimmed)) {
+    return true;
+  }
+
+  // Strip Whisper's auto-inserted trailing period/punctuation to inspect the final spoken word
+  const withoutTrailingPunct = trimmed.replace(/[.?!,;:\s]+$/, '');
+  if (!withoutTrailingPunct) return false;
+
+  if (TRAILING_INCOMPLETE_PHRASES.test(withoutTrailingPunct)) {
+    return true;
+  }
+
+  const words = withoutTrailingPunct.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return false;
+
+  const lastWord = words[words.length - 1].toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  if (TRAILING_INCOMPLETE_WORDS.has(lastWord)) {
+    return true;
+  }
+
+  // Under 6 words without a clear question mark -> hold for stitching grace window
+  if (words.length < 6 && !/\?$/.test(trimmed)) {
+    return true;
+  }
+
+  // Short lead-in framing clause (<= 8 words) with no question mark or interrogative/imperative cue
+  if (
+    words.length <= 8 &&
+    !/\?$/.test(trimmed) &&
+    LEAD_IN_CLAUSE_PREFIX.test(withoutTrailingPunct) &&
+    !QUESTION_OR_IMPERATIVE_CUE.test(withoutTrailingPunct)
+  ) {
+    return true;
+  }
+
+  return false;
+}
 
 export class AudioPipelineEngine {
   private isListening = false;
@@ -97,10 +161,12 @@ export class AudioPipelineEngine {
   private callbacks: AudioPipelineCallbacks | null = null;
   private listeningGuardMode: ListeningGuardMode = 'smart_dual';
 
-  // Rolling Accumulation & Mid-Sentence Pause Merge Buffer
-  private lastUtteranceText = '';
-  private lastUtteranceTimestamp = 0;
+  // Two-Stage Semantic Utterance Stitching Buffer
+  private pendingUtteranceBuffer = '';
   private pendingSegmentId = '';
+  private pendingStartTime = 0;
+  private pendingStitchTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastUtteranceText = '';
 
   // Real-time cancellation controller for in-flight answer streams
   private answerAbortController: AbortController | null = null;
@@ -173,6 +239,24 @@ export class AudioPipelineEngine {
     return this.listeningGuardMode;
   }
 
+  public hasPendingUtterance(): boolean {
+    return Boolean(this.pendingUtteranceBuffer.trim());
+  }
+
+  private clearPendingStitchTimer(): void {
+    if (this.pendingStitchTimer) {
+      clearTimeout(this.pendingStitchTimer);
+      this.pendingStitchTimer = null;
+    }
+  }
+
+  private resetPendingUtterance(): void {
+    this.clearPendingStitchTimer();
+    this.pendingUtteranceBuffer = '';
+    this.pendingSegmentId = '';
+    this.pendingStartTime = 0;
+  }
+
   public setListeningGuardMode(mode: ListeningGuardMode): void {
     this.listeningGuardMode = mode;
     semanticGuard.setListeningMode(mode);
@@ -192,9 +276,8 @@ export class AudioPipelineEngine {
       this.cooldownTimer = null;
     }
     this.abortActiveGeneration();
+    this.resetPendingUtterance();
     this.lastUtteranceText = '';
-    this.lastUtteranceTimestamp = 0;
-    this.pendingSegmentId = '';
     this.utteranceBuffer = [];
     this.totalSampleCount = 0;
     this.isSpeaking = false;
@@ -383,8 +466,10 @@ export class AudioPipelineEngine {
 
         if (!this.isSpeaking) {
           if (rms > speechStartThreshold) {
-            // Cancel active generation immediately when interviewer starts speaking!
+            // Cancel active LLM generation if one was running, and pause any pending stitch flush timer
+            // so the interviewer's continuation gets concatenated onto pendingUtteranceBuffer!
             this.abortActiveGeneration();
+            this.clearPendingStitchTimer();
 
             // SPEECH START DETECTION ON SYSTEM LOOPBACK
             this.isSpeaking = true;
@@ -401,14 +486,21 @@ export class AudioPipelineEngine {
               this.totalSampleCount += preChunk.length;
             }
 
-            this.currentSegmentId = Math.random().toString(36).substring(2, 9);
-            this.notifyStatus('speech_detected', '🎧 Interviewer Speaking — Recording Question...');
+            this.currentSegmentId = this.pendingSegmentId || Math.random().toString(36).substring(2, 9);
+            this.notifyStatus(
+              'speech_detected',
+              this.pendingUtteranceBuffer
+                ? '🎧 Interviewer Resumed — Stitching Question...'
+                : '🎧 Interviewer Speaking — Recording Question...'
+            );
 
             if (this.callbacks) {
               this.callbacks.onTranscriptChunk({
                 id: this.currentSegmentId,
                 speaker: 'Interviewer',
-                text: '🎙️ Capturing Interviewer Question...',
+                text: this.pendingUtteranceBuffer
+                  ? `${this.pendingUtteranceBuffer} ...`
+                  : '🎙️ Capturing Interviewer Question...',
                 timestamp: this.getFormattedTime(),
                 isFinal: false,
               });
@@ -514,6 +606,14 @@ export class AudioPipelineEngine {
     this.utterancePeakRms = 0.01;
     this.sysRmsPeak = 0;
     this.netCandidateRmsPeak = 0;
+
+    // If a short noise spike interrupted a pending stitch buffer, re-arm the flush timer so it never gets stranded
+    if (this.pendingUtteranceBuffer.trim()) {
+      this.schedulePendingStitchFlush(STITCH_GRACE_WINDOW_MS);
+      this.notifyStatus('ready', '⏳ Stitching Question — Waiting 1.4s (Cmd+Enter to Answer Now)');
+      return;
+    }
+
     this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
     if (this.callbacks) {
       this.callbacks.onTranscriptChunk({
@@ -524,6 +624,68 @@ export class AudioPipelineEngine {
         isFinal: true,
       });
     }
+  }
+
+  private schedulePendingStitchFlush(graceMs = STITCH_GRACE_WINDOW_MS): void {
+    this.clearPendingStitchTimer();
+    this.pendingStitchTimer = setTimeout(() => {
+      this.pendingStitchTimer = null;
+      const buffered = this.pendingUtteranceBuffer.trim();
+      if (!buffered) return;
+      const segId = this.pendingSegmentId || Math.random().toString(36).substring(2, 9);
+      const startedAt = this.pendingStartTime || Date.now();
+      console.log(`[AudioPipeline] Stitch grace window (${graceMs}ms) expired — firing buffered question: "${buffered}"`);
+      void this.flushPendingText(buffered, segId, startedAt);
+    }, graceMs);
+  }
+
+  private async flushPendingText(
+    finalQuestionText: string,
+    effectiveSegmentId: string,
+    startTime: number
+  ): Promise<void> {
+    this.resetPendingUtterance();
+    const cleanText = finalQuestionText.trim();
+    if (!cleanText) {
+      this.isProcessing = false;
+      this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+      return;
+    }
+
+    this.lastUtteranceText = cleanText;
+
+    // Update transcript on UI ticker (in-place replaces partial chunk via matching segment ID)
+    this.callbacks?.onTranscriptChunk({
+      id: effectiveSegmentId,
+      speaker: 'Interviewer',
+      speakerLabel: 'Interviewer',
+      isEcho: false,
+      text: cleanText,
+      timestamp: this.getFormattedTime(),
+      isFinal: true,
+    });
+
+    // Discard short noise fragments, interjections, or filler acknowledgements (< 3 words)
+    const words = cleanText.split(/\s+/).filter(Boolean);
+    const isFiller = /^(?:yeah|yes|yep|okay|ok|uh-huh|right|sure|cool|got it|mhm|mm|ah|oh)\.?$/i.test(cleanText);
+
+    if (words.length < 3 || isFiller) {
+      console.log(`[AudioPipeline] Discarded short fragment/filler (${words.length} words): "${cleanText}"`);
+      this.isProcessing = false;
+      this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+      return;
+    }
+
+    // Check if user locked the active answer on screen
+    if (this.isAnswerLocked) {
+      console.log('🔒 [AudioPipeline] Answer generation skipped: Current answer is locked on screen.');
+      this.isProcessing = false;
+      this.notifyStatus('ready', '🔒 Answer Locked — System Stream Active');
+      return;
+    }
+
+    this.isProcessing = false;
+    await this.dispatchAnswerGeneration(cleanText, startTime);
   }
 
   /**
@@ -541,16 +703,20 @@ export class AudioPipelineEngine {
 
   /**
    * Finalizes utterance using 8kHz 16-bit Mono downsampling (<15KB payload, <35ms upload).
+   * Applies Two-Stage Semantic Endpointing: holds incomplete thoughts in `pendingUtteranceBuffer`
+   * for a 1400ms grace window and stitches resumed speech into one coherent question.
    */
   public async finalizeUtteranceWithBuffer(
     buffer: Float32Array[],
     silenceElapsed: number,
     speakerTag: SpeakerTag,
-    segmentId: string
+    segmentId: string,
+    forceFlush = false
   ): Promise<void> {
     if (this.isProcessing || buffer.length === 0) return;
 
     this.isProcessing = true;
+    this.clearPendingStitchTimer();
     this.notifyStatus('processing', '⚡ Transcribing via Groq Whisper Turbo (8kHz)...');
 
     try {
@@ -580,13 +746,14 @@ export class AudioPipelineEngine {
       // Flush pre-roll ring buffer
       this.preRollRingBuffer = [];
 
-      // 4. STAGE 1: Sub-300ms ASR Transcription (<10ms handoff to network)
+      // 4. STAGE 1: Sub-300ms ASR Transcription seeded with candidate's RAG project/tech vocabulary
       let transcriptText = '';
       const startTime = Date.now();
 
       if (hasGroqApiKey()) {
         try {
-          const { text } = await transcribeAudioWithGroqWhisper(wavBlob);
+          const vocabPrompt = buildWhisperVocabularyPrompt();
+          const { text } = await transcribeAudioWithGroqWhisper(wavBlob, 'en', undefined, vocabPrompt);
           transcriptText = (text || '').trim();
         } catch (whisperErr) {
           console.warn('Groq Whisper transcription failed, trying Gemini ASR:', whisperErr);
@@ -611,68 +778,68 @@ export class AudioPipelineEngine {
 
       if (isNoise) {
         this.isProcessing = false;
+        if (this.pendingUtteranceBuffer.trim()) {
+          if (forceFlush) {
+            await this.flushPendingText(
+              this.pendingUtteranceBuffer.trim(),
+              this.pendingSegmentId || segmentId,
+              this.pendingStartTime || startTime
+            );
+          } else {
+            this.schedulePendingStitchFlush(STITCH_GRACE_WINDOW_MS);
+            this.notifyStatus('ready', '⏳ Stitching Question — Waiting 1.4s (Cmd+Enter to Answer Now)');
+          }
+          return;
+        }
         this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
         return;
       }
 
-      // 5. Intelligent Rolling Merge Buffer for Mid-Sentence Pauses & Breaths
-      const now = Date.now();
-      let finalQuestionText = transcriptText;
-      let effectiveSegmentId = segmentId;
+      // 5. Stage 2 Semantic Utterance Stitching (`pendingUtteranceBuffer`)
+      const stitchedText = this.pendingUtteranceBuffer
+        ? `${this.pendingUtteranceBuffer} ${transcriptText}`.trim()
+        : transcriptText;
+      const effectiveSegmentId = this.pendingSegmentId || segmentId;
+      if (!this.pendingStartTime) {
+        this.pendingStartTime = startTime;
+      }
 
-      const timeSinceLastUtterance = now - this.lastUtteranceTimestamp;
-      const previousEndedWithTerminal = /[?.!]$/.test(this.lastUtteranceText.trim());
+      const words = stitchedText.split(/\s+/).filter(Boolean);
+      const isFillerOnly = /^(?:yeah|yes|yep|okay|ok|uh-huh|right|sure|cool|got it|mhm|mm|ah|oh)\.?$/i.test(stitchedText);
 
-      if (
-        this.lastUtteranceText &&
-        timeSinceLastUtterance <= CHUNK_MERGE_WINDOW_MS &&
-        !previousEndedWithTerminal
-      ) {
-        // Automatically merge chunks into a single unified sentence
-        finalQuestionText = `${this.lastUtteranceText} ${transcriptText}`.trim();
-        effectiveSegmentId = this.pendingSegmentId || segmentId;
+      if (isFillerOnly && !this.pendingUtteranceBuffer) {
+        console.log(`[AudioPipeline] Discarded standalone filler: "${stitchedText}"`);
+        this.isProcessing = false;
+        this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+        return;
+      }
+
+      if (!forceFlush && isUtteranceSemanticallyIncomplete(stitchedText)) {
+        this.pendingUtteranceBuffer = stitchedText;
+        this.pendingSegmentId = effectiveSegmentId;
         console.log(
-          `[AudioPipeline] Merged mid-sentence pause utterance (${timeSinceLastUtterance}ms gap): "${finalQuestionText}"`
+          `[AudioPipeline] Incomplete utterance buffered for ${STITCH_GRACE_WINDOW_MS}ms grace window: "${stitchedText}"`
         );
-      }
 
-      this.lastUtteranceText = finalQuestionText;
-      this.lastUtteranceTimestamp = now;
-      this.pendingSegmentId = effectiveSegmentId;
+        // Show buffered partial text on ticker while waiting for continuation
+        this.callbacks?.onTranscriptChunk({
+          id: effectiveSegmentId,
+          speaker: 'Interviewer',
+          speakerLabel: 'Interviewer',
+          isEcho: false,
+          text: `${stitchedText} ...`,
+          timestamp: this.getFormattedTime(),
+          isFinal: false,
+        });
 
-      // Update transcript on UI ticker (in-place replaces partial chunk via matching segment ID)
-      this.callbacks?.onTranscriptChunk({
-        id: effectiveSegmentId,
-        speaker: 'Interviewer',
-        speakerLabel: 'Interviewer',
-        isEcho: false,
-        text: finalQuestionText,
-        timestamp: this.getFormattedTime(),
-        isFinal: true,
-      });
-
-      // Discard short noise fragments, interjections, or filler acknowledgements (< 3 words)
-      const words = finalQuestionText.trim().split(/\s+/).filter(Boolean);
-      const isFiller = /^(?:yeah|yes|yep|okay|ok|uh-huh|right|sure|cool|got it|mhm|mm|ah|oh)\.?$/i.test(finalQuestionText.trim());
-
-      if (words.length < 3 || isFiller) {
-        console.log(`[AudioPipeline] Discarded short fragment/filler (${words.length} words): "${finalQuestionText}"`);
         this.isProcessing = false;
-        this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+        this.notifyStatus('ready', '⏳ Stitching Pause (1.4s grace • Cmd+Enter to Answer Now)');
+        this.schedulePendingStitchFlush(STITCH_GRACE_WINDOW_MS);
         return;
       }
 
-      // Check if user locked the active answer on screen
-      if (this.isAnswerLocked) {
-        console.log('🔒 [AudioPipeline] Answer generation skipped: Current answer is locked on screen.');
-        this.isProcessing = false;
-        this.notifyStatus('ready', '🔒 Answer Locked — System Stream Active');
-        return;
-      }
-
-      // Release lock & IMMEDIATELY pipe into Stage 2 Parakeet LLM streaming (Zero artificial debounce)
-      this.isProcessing = false;
-      await this.dispatchAnswerGeneration(finalQuestionText, startTime);
+      // Sentence is semantically complete (or user hit Cmd+Enter): flush and fire LLM!
+      await this.flushPendingText(stitchedText, effectiveSegmentId, this.pendingStartTime || startTime);
     } catch (err) {
       console.warn('Utterance ASR error:', err);
       if (this.callbacks) {
@@ -685,7 +852,7 @@ export class AudioPipelineEngine {
 
   /**
    * Dispatches LLM answer generation (Groq Llama-3.3-70B or Gemini Flash single-pass streaming)
-   * Runs with zero artificial buffering and supports sub-millisecond abort cancellation.
+   * with Hybrid RAG chunk retrieval and sub-millisecond abort cancellation.
    */
   public async dispatchAnswerGeneration(questionText: string, startTime: number): Promise<void> {
     if (this.isAnswerLocked) {
@@ -708,11 +875,16 @@ export class AudioPipelineEngine {
     const resumeContext = getCachedInterviewContext();
 
     try {
-      this.notifyStatus('processing', '⚡ Streaming Parakeet 2.0 Answer (Zero Latency)...');
+      this.notifyStatus('processing', '⚡ Retrieving RAG Context & Streaming Answer...');
 
       await streamParakeetAnswerFromText({
         question: questionText,
         resumeContext,
+        onRagMatch: (matchedLabels, latencyMs) => {
+          if (!abortController.signal.aborted) {
+            this.callbacks?.onRagMatch?.(matchedLabels, latencyMs);
+          }
+        },
         onChunk: (answerMarkdown) => {
           if (abortController.signal.aborted) return;
           completedAnswer = answerMarkdown;
@@ -751,24 +923,30 @@ export class AudioPipelineEngine {
   }
 
   /**
-   * Force Answer Now: Immediately flushes audio buffer or triggers pending question
+   * Force Answer Now (Cmd + Enter): Immediately flushes audio buffer or pendingUtteranceBuffer with zero wait
    */
   public async forceTrigger(): Promise<void> {
+    this.clearPendingStitchTimer();
     if (this.utteranceBuffer.length > 0) {
-      await this.finalizeUtterance();
+      await this.finalizeUtterance(true);
+    } else if (this.pendingUtteranceBuffer.trim()) {
+      const buffered = this.pendingUtteranceBuffer.trim();
+      const segId = this.pendingSegmentId || Math.random().toString(36).substring(2, 9);
+      const startedAt = this.pendingStartTime || Date.now();
+      await this.flushPendingText(buffered, segId, startedAt);
     } else if (this.lastUtteranceText) {
       await this.dispatchAnswerGeneration(this.lastUtteranceText, Date.now());
     }
   }
 
-  public async finalizeUtterance(): Promise<void> {
+  public async finalizeUtterance(forceFlush = false): Promise<void> {
     if (this.utteranceBuffer.length === 0) return;
     const bufferSnapshot = [...this.utteranceBuffer];
     const silenceElapsed = this.silenceStartTime > 0 ? Date.now() - this.silenceStartTime : 0;
     const speakerTag = this.currentSpeakerTag;
     const segmentId = this.currentSegmentId || Math.random().toString(36).substring(2, 9);
     this.resetUtteranceStateSilently();
-    await this.finalizeUtteranceWithBuffer(bufferSnapshot, silenceElapsed, speakerTag, segmentId);
+    await this.finalizeUtteranceWithBuffer(bufferSnapshot, silenceElapsed, speakerTag, segmentId, forceFlush);
   }
 
   /**
@@ -805,9 +983,8 @@ export class AudioPipelineEngine {
     this.sysRmsPeak = 0;
     this.netCandidateRmsPeak = 0;
 
+    this.resetPendingUtterance();
     this.lastUtteranceText = '';
-    this.lastUtteranceTimestamp = 0;
-    this.pendingSegmentId = '';
 
     if (this.cooldownTimer) {
       clearTimeout(this.cooldownTimer);
