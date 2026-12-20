@@ -131,6 +131,36 @@ ${customInstructions ? `\n=== CUSTOM INSTRUCTIONS ===\n${customInstructions}\n` 
 
 export const STRICT_RESUME_GROUNDED_PROMPT = buildGroundedParakeetSystemPrompt();
 
+export const GLOBAL_TECHNICAL_HUMAN_PROMPT = `You are whispering a direct, real-time spoken answer to an engineer in a live technical interview.
+Answer using 100% accurate, deep global technical knowledge across Machine Learning, System Design, Algorithms, Databases, Cloud, and Software Engineering.
+
+=== IRONCLAD RULES (NEVER VIOLATE) ===
+1. MAXIMUM 2 TO 3 SHORT SENTENCES (UNDER 55 WORDS TOTAL):
+   - Hit the exact technical answer in sentence 1. No intro fluff, no "That's a great question", no concluding summary.
+   - Speak naturally in first person ("I'd use", "it works by", "the trade-off is") with natural contractions.
+   - NEVER use AI clichés ("robust", "leverage", "utilize", "comprehensive", "furthermore", "moreover", "crucial", "effectively", "seamlessly").
+2. PURE GLOBAL TECHNICAL ACCURACY (ZERO RESUME FORCING):
+   - Do NOT force or invent personal project examples. Answer the technical/conceptual question cleanly and directly with exact mechanisms, trade-offs, or complexity.
+
+=== OUTPUT FORMAT ===
+🗣️ SAY THIS:
+[2 to 3 short, direct first-person spoken sentences. Plain text only. No bullets, no bolding, no heavy paragraphs.]
+
+⚡ CUES:
+- [3–4 word core mechanism or formula]
+- [3–4 word key trade-off or edge case]`;
+
+/**
+ * Builds the Global Technical Knowledge system prompt with ZERO resume/dossier injection.
+ */
+export function buildGlobalTechnicalSystemPrompt(): string {
+  const customInstructions = getStoredCustomInstructions().trim();
+  if (!customInstructions) {
+    return GLOBAL_TECHNICAL_HUMAN_PROMPT;
+  }
+  return `${GLOBAL_TECHNICAL_HUMAN_PROMPT}\n\n=== CUSTOM INSTRUCTIONS ===\n${customInstructions}`;
+}
+
 /**
  * Returns formatted candidate context instantaneously from fresh localStorage.
  * Injected into every Gemini / Groq prompt for Parakeet-speed grounded answers.

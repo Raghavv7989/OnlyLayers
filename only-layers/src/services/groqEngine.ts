@@ -6,11 +6,15 @@
  * Total End-to-End Latency: < 0.8 seconds
  */
 
-import { getCachedInterviewContext, buildGroundedParakeetSystemPrompt, BASE_PARAKEET_PERSONA, STRICT_RESUME_GROUNDED_PROMPT } from './resumeEngine';
-import { getStoredDetectedProjects, getStoredResumeDossier } from './resumeAnalyzer';
 import {
-  retrieveRelevantResumeChunks,
-  buildWhisperVocabularyPrompt,
+  buildGroundedParakeetSystemPrompt,
+  buildGlobalTechnicalSystemPrompt,
+  BASE_PARAKEET_PERSONA,
+  STRICT_RESUME_GROUNDED_PROMPT,
+} from './resumeEngine';
+import {
+  classifyAndRetrieveContext,
+  type AnswerKnowledgeMode,
   type ResumeChunk,
 } from './resumeRAG';
 import { streamQuickAnswer, type ConversationTurn } from './geminiLive';
@@ -46,21 +50,22 @@ export interface GroqStreamOptions {
   question: string;
   resumeContext?: string;
   ragChunks?: ResumeChunk[];
+  knowledgeMode?: AnswerKnowledgeMode;
   conversationHistory?: GroqConversationTurn[];
-  onRagMatch?: (matchedLabels: string[], latencyMs: number) => void;
+  onRagMatch?: (matchedLabels: string[], latencyMs: number, mode?: AnswerKnowledgeMode) => void;
   onChunk: (chunkText: string) => void;
   signal?: AbortSignal;
 }
 
 /**
  * Stage 1: Blazing-Fast ASR via Groq Whisper Large-v3-Turbo
- * Seeds the Whisper `prompt` field with candidate projects & tech stack for accurate technical noun recognition.
+ * Uses a short, clean prompt so Whisper does not hallucinate resume words over normal speech.
  */
 export async function transcribeAudioWithGroqWhisper(
   wavBlob: Blob,
   language = 'en',
   signal?: AbortSignal,
-  prompt?: string
+  prompt = 'Live technical interview question.'
 ): Promise<{ text: string; durationMs: number }> {
   if (signal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
@@ -79,9 +84,9 @@ export async function transcribeAudioWithGroqWhisper(
   formData.append('language', language);
   formData.append('response_format', 'json');
 
-  const vocabPrompt = prompt !== undefined ? prompt.trim() : buildWhisperVocabularyPrompt();
-  if (vocabPrompt) {
-    formData.append('prompt', vocabPrompt);
+  const cleanPrompt = prompt.trim();
+  if (cleanPrompt) {
+    formData.append('prompt', cleanPrompt);
   }
 
   const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
@@ -123,6 +128,7 @@ export async function streamGroqAnswer({
   question,
   resumeContext,
   ragChunks,
+  knowledgeMode,
   conversationHistory = [],
   onRagMatch,
   onChunk,
@@ -137,25 +143,32 @@ export async function streamGroqAnswer({
     throw new Error('Groq API Key is not configured.');
   }
 
-  let effectiveRagChunks = ragChunks;
+  let effectiveMode: AnswerKnowledgeMode = knowledgeMode || 'GLOBAL_TECHNICAL';
+  let effectiveRagChunks: ResumeChunk[] = ragChunks || [];
   let matchedLabels: string[] = [];
-  if (!effectiveRagChunks) {
-    const retrieval = await retrieveRelevantResumeChunks(question, 3);
+
+  if (!knowledgeMode) {
+    const classified = await classifyAndRetrieveContext(question, 3);
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    effectiveRagChunks = retrieval.chunks;
-    matchedLabels = retrieval.matchedLabels;
-    if (matchedLabels.length > 0) {
-      onRagMatch?.(matchedLabels, retrieval.latencyMs);
-    }
+    effectiveMode = classified.mode;
+    effectiveRagChunks = classified.chunks;
+    matchedLabels = classified.matchedLabels;
+    onRagMatch?.(matchedLabels, classified.latencyMs, effectiveMode);
   } else {
     matchedLabels = effectiveRagChunks
       .filter((c) => c.type !== 'profile_summary')
       .map((c) => c.title);
+    if (matchedLabels.length === 0 && effectiveRagChunks.length > 0) {
+      matchedLabels = effectiveRagChunks.map((c) => c.title);
+    }
   }
 
-  const systemPrompt = buildGroundedParakeetSystemPrompt(resumeContext, effectiveRagChunks);
+  const systemPrompt =
+    effectiveMode === 'RESUME_GROUNDED'
+      ? buildGroundedParakeetSystemPrompt(resumeContext, effectiveRagChunks)
+      : buildGlobalTechnicalSystemPrompt();
 
   const messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
     { role: 'system', content: systemPrompt },
@@ -168,16 +181,10 @@ export async function streamGroqAnswer({
     }
   }
 
-  // Build ground-anchored user payload with matched RAG chunks or dossier projects
-  const detectedProjects = getStoredDetectedProjects();
-  let userPayload = question;
-  if (matchedLabels.length > 0) {
-    userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short first-person spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Ground 100% in the retrieved RAG context (${matchedLabels.slice(0, 3).join(', ')}). Zero AI clichés.`;
-  } else if (detectedProjects.length > 0) {
-    userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier projects (${detectedProjects.slice(0, 4).join(', ')}). Zero AI clichés.`;
-  } else if (getStoredResumeDossier() || localStorage.getItem('only_layers_resume_text')) {
-    userPayload = `[Interviewer Question]: ${question}\n[Directive]: 2-3 short spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Casual-confident human English with natural contractions. Ground strictly in Candidate Dossier. Zero AI clichés.`;
-  }
+  const userPayload =
+    effectiveMode === 'RESUME_GROUNDED'
+      ? `[Interviewer Question]: ${question}\n[Directive]: 2-3 short first-person spoken sentences max (under 55 words total). Hit the answer directly in sentence 1. Ground 100% in the retrieved resume context (${matchedLabels.slice(0, 3).join(', ') || 'Candidate Profile'}). Zero AI clichés.`
+      : `[Interviewer Question]: ${question}\n[Directive]: 2-3 short first-person spoken sentences max (under 55 words total). Hit the answer directly in sentence 1 using accurate global technical knowledge. Do NOT force unrelated resume projects. Zero AI clichés.`;
 
   // Append the current question
   messages.push({ role: 'user', content: userPayload });
@@ -300,6 +307,7 @@ export async function streamParakeetAnswerFromText({
   question,
   resumeContext,
   ragChunks,
+  knowledgeMode,
   conversationHistory = [],
   onRagMatch,
   onChunk,
@@ -312,16 +320,16 @@ export async function streamParakeetAnswerFromText({
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  let effectiveRagChunks = ragChunks;
-  if (!effectiveRagChunks) {
-    const retrieval = await retrieveRelevantResumeChunks(cleanQ, 3);
+  let effectiveMode: AnswerKnowledgeMode = knowledgeMode || 'GLOBAL_TECHNICAL';
+  let effectiveRagChunks = ragChunks || [];
+  if (!knowledgeMode) {
+    const classified = await classifyAndRetrieveContext(cleanQ, 3);
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    effectiveRagChunks = retrieval.chunks;
-    if (retrieval.matchedLabels.length > 0) {
-      onRagMatch?.(retrieval.matchedLabels, retrieval.latencyMs);
-    }
+    effectiveMode = classified.mode;
+    effectiveRagChunks = classified.chunks;
+    onRagMatch?.(classified.matchedLabels, classified.latencyMs, effectiveMode);
   }
 
   // 1. Primary: Groq Llama-3.3-70b-versatile
@@ -331,6 +339,7 @@ export async function streamParakeetAnswerFromText({
         question: cleanQ,
         resumeContext,
         ragChunks: effectiveRagChunks,
+        knowledgeMode: effectiveMode,
         conversationHistory,
         onRagMatch,
         onChunk,
@@ -354,6 +363,7 @@ export async function streamParakeetAnswerFromText({
     prompt: cleanQ,
     resumeContext,
     ragChunks: effectiveRagChunks,
+    knowledgeMode: effectiveMode,
     conversationHistory: geminiHistory,
     onRagMatch,
     onChunk,

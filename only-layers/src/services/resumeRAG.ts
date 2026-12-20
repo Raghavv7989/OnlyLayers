@@ -56,6 +56,17 @@ export interface RAGIndexResult {
   indexedAt: number;
 }
 
+export type AnswerKnowledgeMode = 'RESUME_GROUNDED' | 'GLOBAL_TECHNICAL';
+
+export interface ClassifiedContextResult {
+  mode: AnswerKnowledgeMode;
+  chunks: ResumeChunk[];
+  topMatches: RetrievedChunkResult[];
+  matchedLabels: string[];
+  latencyMs: number;
+  reason: string;
+}
+
 export const RAG_DB_NAME = 'only_layers_rag_db';
 export const RAG_STORE_NAME = 'resume_chunks';
 export const RAG_DB_VERSION = 1;
@@ -231,11 +242,10 @@ function computeBM25Scores(
     if (score > maxScore) maxScore = score;
   });
 
-  // Normalize to [0, 1]
-  if (maxScore > 0) {
-    for (const [id, raw] of scores.entries()) {
-      scores.set(id, raw / maxScore);
-    }
+  // Normalize using query-length-aware saturation so a weak 1-word overlap never inflates to 1.0
+  const normDivisor = Math.max(3.5, uniqueQueryTokens.length * 1.5);
+  for (const [id, raw] of scores.entries()) {
+    scores.set(id, Math.min(1, raw / normDivisor));
   }
 
   return scores;
@@ -970,6 +980,101 @@ export async function retrieveRelevantResumeChunks(
     matchedLabels,
     latencyMs,
     usedEmbeddings,
+  };
+}
+
+const EXPLICIT_RESUME_INTENT_REGEX =
+  /\b(?:your project|your projects|your resume|your cv|you built|you've built|you created|you implemented|you designed|you developed|your experience|your internship|your internships|your role|your background|your tech stack|your stack|tell me about a time|challenge you faced|walk me through|why did you use|why did you choose|in your project|at your (?:last|previous|current) (?:job|company|role|internship))\b/i;
+
+export function hasExplicitResumeIntent(question: string): boolean {
+  return EXPLICIT_RESUME_INTENT_REGEX.test(question || '');
+}
+
+/**
+ * 2-Mode RAG Relevance Gate & Global Knowledge Router:
+ * - Mode A (RESUME_GROUNDED): Triggered ONLY when the question explicitly references the
+ *   candidate's background/projects OR when the top RAG chunk is a high-confidence match
+ *   (exact project name match OR hybrid score >= 0.55). Injects ONLY chunks with score >= 0.45.
+ * - Mode B (GLOBAL_TECHNICAL): Default for general technical/conceptual questions (ML, System
+ *   Design, DSA, Databases, Cloud) that do not strongly match the resume. Injects ZERO resume chunks.
+ */
+export async function classifyAndRetrieveContext(
+  question: string,
+  topK = 3
+): Promise<ClassifiedContextResult> {
+  const retrieval = await retrieveRelevantResumeChunks(question, topK);
+
+  if (retrieval.chunks.length === 0) {
+    return {
+      mode: 'GLOBAL_TECHNICAL',
+      chunks: [],
+      topMatches: [],
+      matchedLabels: [],
+      latencyMs: retrieval.latencyMs,
+      reason: 'No resume chunks indexed — using global technical knowledge',
+    };
+  }
+
+  const explicitIntent = hasExplicitResumeIntent(question);
+  const topMatch = retrieval.topMatches[0];
+  const hasExactProjectMatch = Boolean(topMatch && topMatch.exactBoost >= 0.9);
+  const hasHighConfidenceScore = Boolean(topMatch && topMatch.score >= 0.55);
+
+  if (!explicitIntent && !hasExactProjectMatch && !hasHighConfidenceScore) {
+    return {
+      mode: 'GLOBAL_TECHNICAL',
+      chunks: [],
+      topMatches: retrieval.topMatches,
+      matchedLabels: [],
+      latencyMs: retrieval.latencyMs,
+      reason: `General technical question (top score: ${topMatch ? topMatch.score.toFixed(2) : '0.00'} < 0.55) — using global technical knowledge`,
+    };
+  }
+
+  // Mode A: RESUME_GROUNDED — inject ONLY matching chunks (score >= 0.45)
+  const strongMatches = retrieval.topMatches.filter((m) => m.score >= 0.45);
+  const selectedChunks: ResumeChunk[] = [];
+  const seenIds = new Set<string>();
+
+  if (strongMatches.length > 0) {
+    for (const m of strongMatches) {
+      if (!seenIds.has(m.chunk.id)) {
+        selectedChunks.push(m.chunk);
+        seenIds.add(m.chunk.id);
+      }
+    }
+    if (retrieval.profileSummary && !seenIds.has(retrieval.profileSummary.id)) {
+      selectedChunks.unshift(retrieval.profileSummary);
+      seenIds.add(retrieval.profileSummary.id);
+    }
+  } else {
+    // Explicit resume intent (e.g. "Walk me through your background") with no single dominant project
+    if (retrieval.profileSummary) {
+      selectedChunks.push(retrieval.profileSummary);
+      seenIds.add(retrieval.profileSummary.id);
+    }
+    for (const m of retrieval.topMatches.slice(0, 2)) {
+      if (!seenIds.has(m.chunk.id)) {
+        selectedChunks.push(m.chunk);
+        seenIds.add(m.chunk.id);
+      }
+    }
+  }
+
+  const matchedLabels =
+    strongMatches.length > 0
+      ? strongMatches.map((m) => m.chunk.title)
+      : selectedChunks.map((c) => c.title);
+
+  return {
+    mode: 'RESUME_GROUNDED',
+    chunks: selectedChunks,
+    topMatches: retrieval.topMatches,
+    matchedLabels,
+    latencyMs: retrieval.latencyMs,
+    reason: explicitIntent
+      ? 'Explicit resume/experience intent detected'
+      : `High-confidence RAG match (${topMatch.chunk.title}: ${topMatch.score.toFixed(2)})`,
   };
 }
 

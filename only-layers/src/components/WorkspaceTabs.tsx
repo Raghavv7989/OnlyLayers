@@ -44,6 +44,7 @@ import {
 } from '../services/groqEngine';
 import { getCachedInterviewContext } from '../services/resumeEngine';
 import { getStoredDetectedProjects } from '../services/resumeAnalyzer';
+import { type AnswerKnowledgeMode } from '../services/resumeRAG';
 import { semanticGuard, ConversationState, ListeningGuardMode } from '../services/semanticGuard';
 
 export type WorkspaceTabType = 'copilot' | 'screen' | 'resume' | 'debrief' | 'audio';
@@ -220,6 +221,10 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
   });
   const [transcriptSegments, setTranscriptSegments] = useState<TranscriptSegment[]>([]);
   const [interimText, setInterimText] = useState('');
+  const [liveCaptionInterim, setLiveCaptionInterim] = useState('');
+  const [isLiveCaptionSpeaking, setIsLiveCaptionSpeaking] = useState(false);
+  const [recentCaptions, setRecentCaptions] = useState<string[]>([]);
+  const captionsScrollRef = useRef<HTMLDivElement>(null);
   const [pipelineError, setPipelineError] = useState<string | null>(null);
 
   // Multi-Turn Conversation Memory
@@ -231,6 +236,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
   const [generationTimeMs, setGenerationTimeMs] = useState<number | null>(null);
   const [ragMatchedLabels, setRagMatchedLabels] = useState<string[]>([]);
   const [ragLatencyMs, setRagLatencyMs] = useState<number | null>(null);
+  const [answerKnowledgeMode, setAnswerKnowledgeMode] = useState<AnswerKnowledgeMode | null>(null);
   const [manualInput, setManualInput] = useState('');
   const [copied, setCopied] = useState(false);
 
@@ -299,6 +305,13 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
       window.electronAPI?.setFocusable?.(true);
     }
   }, [activeTab]);
+
+  // Auto-scroll Live Interviewer Captions strip when new turns or interim words arrive
+  useEffect(() => {
+    if (captionsScrollRef.current) {
+      captionsScrollRef.current.scrollTop = captionsScrollRef.current.scrollHeight;
+    }
+  }, [recentCaptions, liveCaptionInterim, isLiveCaptionSpeaking]);
 
   // Auto-clear dangling interim text after 1.5s so it never gets stuck in "Listening..."
   useEffect(() => {
@@ -429,6 +442,17 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
               setInterimText(seg.text);
             }
           },
+          onLiveCaption: (caption) => {
+            setLiveCaptionInterim(caption.interim);
+            setIsLiveCaptionSpeaking(caption.isSpeaking);
+            if (caption.finalized && caption.finalized.trim()) {
+              const fin = caption.finalized.trim();
+              setRecentCaptions((prev) => {
+                if (prev[prev.length - 1] === fin) return prev;
+                return [...prev, fin].slice(-3);
+              });
+            }
+          },
           onAnswerChunk: (answerText, isDone, latencyMs) => {
             if (isAnswerLockedRef.current) return;
             if (answerText) {
@@ -442,10 +466,11 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
               }
             }
           },
-          onRagMatch: (matchedLabels, latencyMs) => {
+          onRagMatch: (matchedLabels, latencyMs, mode) => {
             if (isAnswerLockedRef.current) return;
             setRagMatchedLabels(matchedLabels);
             setRagLatencyMs(latencyMs);
+            setAnswerKnowledgeMode(mode || (matchedLabels.length > 0 ? 'RESUME_GROUNDED' : 'GLOBAL_TECHNICAL'));
           },
           onVolumeChange: (levels) => {
             setVolumeLevels(levels);
@@ -500,6 +525,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
     setStreamingAnswer('');
     setRagMatchedLabels([]);
     setRagLatencyMs(null);
+    setAnswerKnowledgeMode(null);
     startTimeRef.current = Date.now();
     setGenerationTimeMs(null);
     semanticGuard.setGeneratingAnswer();
@@ -515,10 +541,11 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
         question: cleanQ,
         resumeContext,
         conversationHistory: groqHistory,
-        onRagMatch: (matchedLabels, latencyMs) => {
+        onRagMatch: (matchedLabels, latencyMs, mode) => {
           if (!abortController.signal.aborted) {
             setRagMatchedLabels(matchedLabels);
             setRagLatencyMs(latencyMs);
+            setAnswerKnowledgeMode(mode || (matchedLabels.length > 0 ? 'RESUME_GROUNDED' : 'GLOBAL_TECHNICAL'));
           }
         },
         onChunk: (chunk) => {
@@ -627,6 +654,8 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
   const handleClearTranscript = () => {
     setTranscriptSegments([]);
     setInterimText('');
+    setRecentCaptions([]);
+    setLiveCaptionInterim('');
   };
 
   const handleResetConversationMemory = () => {
@@ -635,6 +664,7 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
     setGenerationTimeMs(null);
     setRagMatchedLabels([]);
     setRagLatencyMs(null);
+    setAnswerKnowledgeMode(null);
     semanticGuard.unlockAwaitingQuestion();
   };
 
@@ -946,9 +976,58 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                   isListening={isListening}
                   onClear={handleClearTranscript}
                   onAnswerQuestion={(question) => handleReAnswer(question)}
-                  maxHeight="max-h-32"
+                  maxHeight="max-h-24"
                 />
               </div>
+
+              {/* Compact Auto-Scrolling Live Interviewer Captions Strip (Last 3 Turns + Interim) */}
+              {(isListening || recentCaptions.length > 0 || liveCaptionInterim) && (
+                <div className="shrink-0 rounded-xl border border-cyan-500/25 bg-slate-950/75 px-2.5 py-1.5 shadow-sm">
+                  <div className="flex items-center justify-between text-[9px] font-mono uppercase tracking-wider text-cyan-300/90 mb-1">
+                    <span className="flex items-center gap-1.5">
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          isLiveCaptionSpeaking
+                            ? 'bg-rose-400 animate-ping'
+                            : isListening
+                            ? 'bg-cyan-400 animate-pulse'
+                            : 'bg-slate-500'
+                        }`}
+                      />
+                      <span>Live Interviewer Captions</span>
+                    </span>
+                    <span className="text-slate-500">
+                      {isLiveCaptionSpeaking ? 'Speaking (16kHz WAV)...' : 'Last 3 turns'}
+                    </span>
+                  </div>
+                  <div
+                    ref={captionsScrollRef}
+                    className="max-h-14 overflow-y-auto space-y-0.5 text-[11px] font-sans leading-snug select-text pr-1"
+                  >
+                    {recentCaptions.length === 0 && !liveCaptionInterim ? (
+                      <div className="text-slate-500 italic text-[10px]">
+                        Waiting for interviewer speech...
+                      </div>
+                    ) : (
+                      <>
+                        {recentCaptions.map((cap, idx) => (
+                          <div key={idx} className="text-slate-300 truncate" title={cap}>
+                            <span className="text-cyan-400/80 font-mono text-[10px] mr-1">▸</span>
+                            {cap}
+                          </div>
+                        ))}
+                        {liveCaptionInterim && (
+                          <div className="text-cyan-200 font-medium">
+                            <span className="text-rose-400 font-mono text-[10px] mr-1">●</span>
+                            {liveCaptionInterim}
+                            <span className="inline-block w-1.5 h-3 bg-cyan-400/80 ml-1 align-middle animate-pulse" />
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Stage 2 Parakeet-Style Fast LLM Answer Card */}
               <div className="flex-1 flex flex-col bg-black/35 rounded-xl border border-white/10 overflow-hidden shadow-inner relative">
@@ -971,24 +1050,32 @@ export const WorkspaceTabs: React.FC<WorkspaceTabsProps> = ({ initialTab = 'copi
                       </>
                     )}
 
-                    {ragMatchedLabels.length > 0 ? (
+                    {answerKnowledgeMode === 'RESUME_GROUNDED' && ragMatchedLabels.length > 0 ? (
                       <span
-                        className="text-[9px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-mono border border-cyan-400/30 flex items-center gap-1 shadow-sm max-w-[240px]"
-                        title={`RAG Match (${ragLatencyMs ?? '<50'}ms): ${ragMatchedLabels.join(' • ')}`}
+                        className="text-[9px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-mono border border-emerald-400/35 flex items-center gap-1 shadow-sm max-w-[240px]"
+                        title={`RESUME_GROUNDED (${ragLatencyMs ?? '<50'}ms): ${ragMatchedLabels.join(' • ')}`}
                       >
-                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                         <span className="truncate">
                           RAG Match: {ragMatchedLabels[0]}
                           {ragMatchedLabels.length > 1 ? ` +${ragMatchedLabels.length - 1}` : ''}
                         </span>
                       </span>
+                    ) : answerKnowledgeMode === 'GLOBAL_TECHNICAL' ? (
+                      <span
+                        className="text-[9px] px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-200 font-mono border border-cyan-400/30 flex items-center gap-1 shadow-sm"
+                        title="General technical question routed to pure Global Technical Knowledge (no resume forcing)"
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0" />
+                        <span>Global Tech Knowledge</span>
+                      </span>
                     ) : detectedProjects.length > 0 ? (
                       <span
                         className="text-[9px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 font-mono border border-emerald-500/30 flex items-center gap-1 shadow-sm"
-                        title={`Grounded strictly in ${detectedProjects.length} resume projects: ${detectedProjects.join(', ')}`}
+                        title={`Indexed ${detectedProjects.length} resume projects: ${detectedProjects.join(', ')}`}
                       >
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                        <span>Resume Grounded ✓ ({detectedProjects.length} Projects)</span>
+                        <span>Resume Indexed ({detectedProjects.length})</span>
                       </span>
                     ) : null}
 

@@ -23,7 +23,6 @@ import {
   streamGroqAnswer,
   streamParakeetAnswerFromText,
 } from './groqEngine';
-import { buildWhisperVocabularyPrompt } from './resumeRAG';
 import {
   semanticGuard,
   SpeakerTag,
@@ -66,10 +65,17 @@ export interface TranscriptSegment {
   isFinal: boolean;
 }
 
+export interface LiveCaptionUpdate {
+  interim: string;
+  finalized: string;
+  isSpeaking: boolean;
+}
+
 export interface AudioPipelineCallbacks {
   onTranscriptChunk: (segment: TranscriptSegment) => void;
+  onLiveCaption?: (caption: LiveCaptionUpdate) => void;
   onAnswerChunk: (answerText: string, isDone: boolean, latencyMs?: number) => void;
-  onRagMatch?: (matchedLabels: string[], latencyMs: number) => void;
+  onRagMatch?: (matchedLabels: string[], latencyMs: number, mode?: 'RESUME_GROUNDED' | 'GLOBAL_TECHNICAL') => void;
   onVolumeChange: (levels: { interviewer: number; mic: number; waveform: number[] }) => void;
   onStatusChange: (status: {
     isListening: boolean;
@@ -82,15 +88,63 @@ export interface AudioPipelineCallbacks {
 }
 
 const SAMPLE_RATE = 16000;
-const TARGET_WAV_SAMPLE_RATE = 8000;   // 8kHz 16-bit Mono WAV downsampling (half byte size, <35ms upload)
-const FRAME_SIZE = 1024;               // 1024 samples = ~64ms per frame at 16kHz for ultra-snappy response
+const TARGET_WAV_SAMPLE_RATE = 16000;  // Clean 16kHz 16-bit Mono WAV for maximum Whisper accuracy
+const FRAME_SIZE = 1024;               // 1024 samples = ~64ms per frame at 16kHz
+const PRE_SPEECH_BUFFER_MS = 350;      // 350ms pre-speech ring buffer prevents clipped first syllables
+const INTERIM_CAPTION_INTERVAL_MS = 1800; // 1.8s rolling non-blocking Whisper snapshot for live captions
 const SILENCE_DURATION_MS = 850;       // 850ms base silence threshold: prevents mid-question breathing/thinking splits
 const STITCH_GRACE_WINDOW_MS = 1400;   // 1400ms semantic stitching grace window for incomplete utterances
 const MIN_SPEECH_DURATION_MS = 700;    // Minimum 700ms spoken speech to discard short noise spikes/clicks
 const MIN_PEAK_RMS_THRESHOLD = 0.018;  // Clean RMS energy threshold for speech gating
 const MAX_UTTERANCE_CAP_MS = 25000;    // 25-second max utterance cap for long in-depth interview questions
 const COOLDOWN_MS = 250;               // 250ms ultra-fast debounce between questions
-const PRE_ROLL_FRAMES = 10;            // 10 frames * 64ms = ~640ms pre-roll ring buffer
+const CLEAN_WHISPER_PROMPT = 'Live technical interview question.';
+
+const WHISPER_HALLUCINATION_PHRASES = new Set([
+  'thank you',
+  'thanks',
+  'thank you very much',
+  'thanks for watching',
+  'thank you for watching',
+  'thanks for listening',
+  'thank you for listening',
+  'mbc',
+  'you',
+  'bye',
+  'bye bye',
+  'goodbye',
+  'please subscribe',
+  'subtitles by',
+  'amara.org',
+  'hmm',
+  'uh',
+  'um',
+]);
+
+/**
+ * Filters out known Whisper silence/noise hallucinations (e.g. "Thank you.", "Thanks for watching.", "MBC", "you", "...").
+ */
+export function isWhisperHallucination(text: string): boolean {
+  const trimmed = (text || '').trim();
+  if (!trimmed) return true;
+
+  if (/^(?:\[(?:silence|noise|background noise|cough|unintelligible|inaudible|music|applause)\]|\s*)$/i.test(trimmed)) {
+    return true;
+  }
+
+  // Pure punctuation or ellipses
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/[.?!,;:\-—"'`~()\[\]]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normalized) return true;
+  if (WHISPER_HALLUCINATION_PHRASES.has(normalized)) return true;
+  if (/^mbc\b/i.test(normalized) || /thanks for watching/i.test(normalized)) return true;
+
+  return false;
+}
 
 const TRAILING_INCOMPLETE_WORDS = new Set([
   'and', 'or', 'so', 'but', 'because', 'about', 'with', 'in', 'to', 'for',
@@ -194,6 +248,8 @@ export class AudioPipelineEngine {
   private speechStartTime = 0;
   private silenceStartTime = 0;
   private isProcessing = false;
+  private lastInterimSnapTime = 0;
+  private isInterimSnapInFlight = false;
 
   // Live waveform history
   private waveformHistory: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
@@ -278,6 +334,9 @@ export class AudioPipelineEngine {
     this.abortActiveGeneration();
     this.resetPendingUtterance();
     this.lastUtteranceText = '';
+    this.isInterimSnapInFlight = false;
+    this.lastInterimSnapTime = 0;
+    this.callbacks?.onLiveCaption?.({ interim: '', finalized: '', isSpeaking: false });
     this.utteranceBuffer = [];
     this.totalSampleCount = 0;
     this.isSpeaking = false;
@@ -413,10 +472,12 @@ export class AudioPipelineEngine {
           );
         }
 
-        // Keep lightweight pre-roll ring buffer
+        // Keep 350ms+ pre-speech ring buffer (scaled to actual AudioContext sampleRate)
+        const inputRate = this.audioContext?.sampleRate || SAMPLE_RATE;
+        const maxPreRollFrames = Math.max(6, Math.ceil(((PRE_SPEECH_BUFFER_MS / 1000) * inputRate) / FRAME_SIZE));
         const frameCopy = new Float32Array(inputBuffer);
         this.preRollRingBuffer.push(frameCopy);
-        if (this.preRollRingBuffer.length > PRE_ROLL_FRAMES) {
+        while (this.preRollRingBuffer.length > maxPreRollFrames) {
           this.preRollRingBuffer.shift();
         }
 
@@ -475,12 +536,13 @@ export class AudioPipelineEngine {
             this.isSpeaking = true;
             this.speechStartTime = now;
             this.silenceStartTime = 0;
+            this.lastInterimSnapTime = now;
             this.utterancePeakRms = rms;
             this.sysRmsPeak = rms;
             this.utteranceBuffer = [];
             this.totalSampleCount = 0;
 
-            // Prepend pre-roll ring buffer so initial syllables ("What", "How", "Why") are preserved!
+            // Prepend 350ms pre-speech ring buffer so initial syllables ("What", "How", "Why") are never clipped
             for (const preChunk of this.preRollRingBuffer) {
               this.utteranceBuffer.push(preChunk);
               this.totalSampleCount += preChunk.length;
@@ -493,6 +555,12 @@ export class AudioPipelineEngine {
                 ? '🎧 Interviewer Resumed — Stitching Question...'
                 : '🎧 Interviewer Speaking — Recording Question...'
             );
+
+            this.callbacks?.onLiveCaption?.({
+              interim: this.pendingUtteranceBuffer ? `${this.pendingUtteranceBuffer} ...` : '',
+              finalized: '',
+              isSpeaking: true,
+            });
 
             if (this.callbacks) {
               this.callbacks.onTranscriptChunk({
@@ -512,6 +580,20 @@ export class AudioPipelineEngine {
           this.sysRmsPeak = Math.max(this.sysRmsPeak, rms);
           this.utteranceBuffer.push(frameCopy);
           this.totalSampleCount += frameCopy.length;
+
+          // Rolling non-blocking interim Whisper snapshot every ~1800ms for live captioning
+          if (
+            now - this.speechStartTime >= INTERIM_CAPTION_INTERVAL_MS &&
+            now - this.lastInterimSnapTime >= INTERIM_CAPTION_INTERVAL_MS &&
+            !this.isInterimSnapInFlight &&
+            this.utterancePeakRms >= MIN_PEAK_RMS_THRESHOLD &&
+            hasGroqApiKey()
+          ) {
+            this.lastInterimSnapTime = now;
+            this.isInterimSnapInFlight = true;
+            const snapshotFrames = [...this.utteranceBuffer];
+            void this.runInterimCaptionSnapshot(snapshotFrames);
+          }
 
           // Enforce 8-second max continuous speech cap with vocal energy verification
           if (now - this.speechStartTime >= MAX_UTTERANCE_CAP_MS) {
@@ -615,6 +697,11 @@ export class AudioPipelineEngine {
     }
 
     this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+    this.callbacks?.onLiveCaption?.({
+      interim: '',
+      finalized: '',
+      isSpeaking: false,
+    });
     if (this.callbacks) {
       this.callbacks.onTranscriptChunk({
         id: this.currentSegmentId,
@@ -623,6 +710,53 @@ export class AudioPipelineEngine {
         timestamp: this.getFormattedTime(),
         isFinal: true,
       });
+    }
+  }
+
+  private async runInterimCaptionSnapshot(frames: Float32Array[]): Promise<void> {
+    try {
+      if (!this.isListening || !this.isSpeaking || frames.length === 0) return;
+
+      let totalSamples = 0;
+      for (const f of frames) totalSamples += f.length;
+      const merged = new Float32Array(totalSamples);
+      let offset = 0;
+      for (const f of frames) {
+        merged.set(f, offset);
+        offset += f.length;
+      }
+
+      const inputRate = this.audioContext?.sampleRate || SAMPLE_RATE;
+      const samples16k = downsampleTo16k(merged, inputRate);
+      const wavBlob = encodeWAV(samples16k, TARGET_WAV_SAMPLE_RATE);
+
+      const { text } = await transcribeAudioWithGroqWhisper(wavBlob, 'en', undefined, CLEAN_WHISPER_PROMPT);
+      if (!this.isSpeaking || !this.isListening) return;
+
+      const clean = (text || '').trim();
+      if (isWhisperHallucination(clean)) return;
+
+      const combinedInterim = this.pendingUtteranceBuffer
+        ? `${this.pendingUtteranceBuffer} ${clean}`.trim()
+        : clean;
+
+      this.callbacks?.onLiveCaption?.({
+        interim: combinedInterim,
+        finalized: '',
+        isSpeaking: true,
+      });
+
+      this.callbacks?.onTranscriptChunk({
+        id: this.currentSegmentId || this.pendingSegmentId || 'interim',
+        speaker: 'Interviewer',
+        text: combinedInterim,
+        timestamp: this.getFormattedTime(),
+        isFinal: false,
+      });
+    } catch {
+      // Non-blocking best-effort live caption snapshot
+    } finally {
+      this.isInterimSnapInFlight = false;
     }
   }
 
@@ -669,12 +803,23 @@ export class AudioPipelineEngine {
     const words = cleanText.split(/\s+/).filter(Boolean);
     const isFiller = /^(?:yeah|yes|yep|okay|ok|uh-huh|right|sure|cool|got it|mhm|mm|ah|oh)\.?$/i.test(cleanText);
 
-    if (words.length < 3 || isFiller) {
-      console.log(`[AudioPipeline] Discarded short fragment/filler (${words.length} words): "${cleanText}"`);
+    if (words.length < 3 || isFiller || isWhisperHallucination(cleanText)) {
+      console.log(`[AudioPipeline] Discarded short fragment/hallucination (${words.length} words): "${cleanText}"`);
       this.isProcessing = false;
       this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
+      this.callbacks?.onLiveCaption?.({
+        interim: '',
+        finalized: '',
+        isSpeaking: false,
+      });
       return;
     }
+
+    this.callbacks?.onLiveCaption?.({
+      interim: '',
+      finalized: cleanText,
+      isSpeaking: false,
+    });
 
     // Check if user locked the active answer on screen
     if (this.isAnswerLocked) {
@@ -702,7 +847,7 @@ export class AudioPipelineEngine {
   }
 
   /**
-   * Finalizes utterance using 8kHz 16-bit Mono downsampling (<15KB payload, <35ms upload).
+   * Finalizes utterance using clean 16kHz 16-bit Mono WAV encoding.
    * Applies Two-Stage Semantic Endpointing: holds incomplete thoughts in `pendingUtteranceBuffer`
    * for a 1400ms grace window and stitches resumed speech into one coherent question.
    */
@@ -717,7 +862,7 @@ export class AudioPipelineEngine {
 
     this.isProcessing = true;
     this.clearPendingStitchTimer();
-    this.notifyStatus('processing', '⚡ Transcribing via Groq Whisper Turbo (8kHz)...');
+    this.notifyStatus('processing', '⚡ Transcribing via Groq Whisper Turbo (16kHz WAV)...');
 
     try {
       // 1. Trim trailing silent frames (leave ~80ms cushion)
@@ -738,22 +883,21 @@ export class AudioPipelineEngine {
         offset += chunk.length;
       }
 
-      // 3. 8kHz 16-bit Mono WAV Downsampling (<15KB upload payload)
+      // 3. 16kHz 16-bit Mono WAV Encoding (maximum Whisper accuracy)
       const inputRate = this.audioContext?.sampleRate || SAMPLE_RATE;
-      const samples8k = downsampleTo8k(merged, inputRate);
-      const wavBlob = encodeWAV(samples8k, TARGET_WAV_SAMPLE_RATE);
+      const samples16k = downsampleTo16k(merged, inputRate);
+      const wavBlob = encodeWAV(samples16k, TARGET_WAV_SAMPLE_RATE);
 
       // Flush pre-roll ring buffer
       this.preRollRingBuffer = [];
 
-      // 4. STAGE 1: Sub-300ms ASR Transcription seeded with candidate's RAG project/tech vocabulary
+      // 4. STAGE 1: Sub-300ms ASR Transcription with clean short Whisper prompt
       let transcriptText = '';
       const startTime = Date.now();
 
       if (hasGroqApiKey()) {
         try {
-          const vocabPrompt = buildWhisperVocabularyPrompt();
-          const { text } = await transcribeAudioWithGroqWhisper(wavBlob, 'en', undefined, vocabPrompt);
+          const { text } = await transcribeAudioWithGroqWhisper(wavBlob, 'en', undefined, CLEAN_WHISPER_PROMPT);
           transcriptText = (text || '').trim();
         } catch (whisperErr) {
           console.warn('Groq Whisper transcription failed, trying Gemini ASR:', whisperErr);
@@ -762,7 +906,7 @@ export class AudioPipelineEngine {
 
       if (!transcriptText) {
         try {
-          this.notifyStatus('processing', '⚡ Transcribing via Gemini Fast ASR (8kHz)...');
+          this.notifyStatus('processing', '⚡ Transcribing via Gemini Fast ASR (16kHz)...');
           const base64Wav = await blobToBase64(wavBlob);
           transcriptText = await transcribeAudioClip(base64Wav, 'audio/wav');
           transcriptText = (transcriptText || '').trim();
@@ -771,12 +915,8 @@ export class AudioPipelineEngine {
         }
       }
 
-      // Filter pure noise or silence hallucinations
-      const isNoise =
-        !transcriptText ||
-        /^(?:\[(?:silence|noise|background noise|cough|unintelligible|inaudible)\]|\s*)$/i.test(transcriptText);
-
-      if (isNoise) {
+      // Filter silence hallucinations ("Thank you.", "Thanks for watching.", "MBC", "you", "...")
+      if (isWhisperHallucination(transcriptText)) {
         this.isProcessing = false;
         if (this.pendingUtteranceBuffer.trim()) {
           if (forceFlush) {
@@ -791,6 +931,11 @@ export class AudioPipelineEngine {
           }
           return;
         }
+        this.callbacks?.onLiveCaption?.({
+          interim: '',
+          finalized: '',
+          isSpeaking: false,
+        });
         this.notifyStatus('ready', '🎧 System Listening — Interviewer Stream Active');
         return;
       }
@@ -821,7 +966,12 @@ export class AudioPipelineEngine {
           `[AudioPipeline] Incomplete utterance buffered for ${STITCH_GRACE_WINDOW_MS}ms grace window: "${stitchedText}"`
         );
 
-        // Show buffered partial text on ticker while waiting for continuation
+        // Show buffered partial text on ticker & live caption bar while waiting for continuation
+        this.callbacks?.onLiveCaption?.({
+          interim: `${stitchedText} ...`,
+          finalized: '',
+          isSpeaking: false,
+        });
         this.callbacks?.onTranscriptChunk({
           id: effectiveSegmentId,
           speaker: 'Interviewer',
@@ -880,9 +1030,9 @@ export class AudioPipelineEngine {
       await streamParakeetAnswerFromText({
         question: questionText,
         resumeContext,
-        onRagMatch: (matchedLabels, latencyMs) => {
+        onRagMatch: (matchedLabels, latencyMs, mode) => {
           if (!abortController.signal.aborted) {
-            this.callbacks?.onRagMatch?.(matchedLabels, latencyMs);
+            this.callbacks?.onRagMatch?.(matchedLabels, latencyMs, mode);
           }
         },
         onChunk: (answerMarkdown) => {
@@ -985,6 +1135,9 @@ export class AudioPipelineEngine {
 
     this.resetPendingUtterance();
     this.lastUtteranceText = '';
+    this.isInterimSnapInFlight = false;
+    this.lastInterimSnapTime = 0;
+    this.callbacks?.onLiveCaption?.({ interim: '', finalized: '', isSpeaking: false });
 
     if (this.cooldownTimer) {
       clearTimeout(this.cooldownTimer);
